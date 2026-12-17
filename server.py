@@ -6,6 +6,7 @@
 """
 import hashlib
 import io
+import functools
 import json
 import os
 import re
@@ -74,6 +75,16 @@ async def only_this_computer(request, call_next):
 
 jobs = {}  # job_id -> {"status", "step", "progress", "song_id", "error"}
 work_lock = threading.Lock()  # 분리는 한 번에 한 곡씩 (메모리 보호)
+# meta.json 읽고-고치고-쓰기를 한 번에 하나씩. 두 요청이 같은 곡을 동시에 고치면 한쪽 변경이 사라지지 않게.
+meta_lock = threading.RLock()
+
+
+def with_meta_lock(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with meta_lock:
+            return fn(*args, **kwargs)
+    return wrapper
 _models = {}  # 모드 -> 불러온 Demucs 모델
 
 
@@ -566,8 +577,9 @@ def run_job(job_id, mode, text=None, upload_path=None, title=None, resplit=None,
 
 # ---------------------------------------------------------------- API
 @app.post("/api/jobs")
-async def create_job(mode: str = Form("ai"), url: str = Form(None), path: str = Form(None),
-                     file: UploadFile = File(None), force: int = Form(0)):
+def create_job(mode: str = Form("ai"), url: str = Form(None), path: str = Form(None),
+               file: UploadFile = File(None), force: int = Form(0)):
+    # 일반 def: 큰 파일 복사가 서버의 다른 요청(진행률 등)을 멈추지 않게 따로 도는 스레드에서 한다.
     if mode not in MODES:
         raise HTTPException(400, "mode")
     job_id = uuid.uuid4().hex
@@ -582,7 +594,8 @@ async def create_job(mode: str = Form("ai"), url: str = Form(None), path: str = 
         args = dict(upload_path=tmp, title=p.stem)
     elif file is not None:
         tmp = LIBRARY / f"_upload_{job_id}{Path(file.filename).suffix.lower()}"
-        tmp.write_bytes(await file.read())
+        with open(tmp, "wb") as out:  # 통째로 메모리에 올리지 않고 조금씩 쓴다
+            shutil.copyfileobj(file.file, out, 1 << 20)
         args = dict(upload_path=tmp, title=Path(file.filename).stem)
     else:
         raise HTTPException(400, "링크나 파일을 넣어 주세요")
@@ -646,7 +659,7 @@ def _size(f):
 
 def _leftovers():
     """지워도 되는 것: 버전이 하나도 안 남은 곡의 원본, 끝난 작업이 남긴 임시 파일."""
-    busy = any(j.get("status") == "running" for j in jobs.values())
+    busy = any(j.get("status") == "running" for j in list(jobs.values()))  # 다른 스레드가 작업을 더해도 안전하게
     keys = {p.parent.name.rsplit("-", 1)[0] for p in LIBRARY.glob("*/meta.json")}
     orphans = [f for f in SOURCES.iterdir() if f.is_file() and f.stem not in keys]
     temp = [] if busy else [d for d in LIBRARY.iterdir()
@@ -815,21 +828,23 @@ def run_transcribe(job_id, song_id, stem, sound, snap):
             if curve:  # 편집 화면의 음높이 선 (한 번 읽은 김에)
                 save_pitch(folder, meta, stem, curve)
             job.update(step="조성과 빠르기 찾는 중", progress=0.85)
-            mix = sum(audiofile.read(folder, n) for n in meta["stems"])
-            tempo = tr.detect_tempo(mix)
+            tempo = meta.get("tempo")  # 곡 빠르기를 이미 쟀으면 모든 트랙을 다시 읽어 섞지 않는다
+            if not tempo:
+                tempo = tr.detect_tempo(sum(audiofile.read(folder, n) for n in meta["stems"]))
             tonic, mode = tr.detect_key(raw)
             (folder / "midi").mkdir(exist_ok=True)
             (folder / "midi" / f"{stem}.json").write_text(json.dumps(
                 {"raw": raw, "key": [tonic, mode], "tempo": tempo}))
             job.update(step="깔끔한 소리로 다시 연주하는 중", progress=0.92)
             count = tr.render(folder, stem, sound, 0, snap)
-            meta = json.loads((folder / "meta.json").read_text())  # 읽는 동안 바뀐 것(녹음 · 다른 음표)을 지우지 않게
-            extras = [x for x in meta.get("extras") or [] if x["id"] != f"{stem}_midi"]
-            extras.append({"id": f"{stem}_midi", "source": stem, "label": f"{MIDI_LABEL.get(stem, stem)} (MIDI)",
-                           "sound": sound, "snap": snap, "transpose": 0, "notes": count,
-                           "key": tr.key_name(tonic, mode), "tempo": round(tempo)})
-            meta["extras"] = extras
-            save_meta(folder, meta)
+            with meta_lock:
+                meta = json.loads((folder / "meta.json").read_text())  # 읽는 동안 바뀐 것(녹음 · 다른 음표)을 지우지 않게
+                extras = [x for x in meta.get("extras") or [] if x["id"] != f"{stem}_midi"]
+                extras.append({"id": f"{stem}_midi", "source": stem, "label": f"{MIDI_LABEL.get(stem, stem)} (MIDI)",
+                               "sound": sound, "snap": snap, "transpose": 0, "notes": count,
+                               "key": tr.key_name(tonic, mode), "tempo": round(tempo)})
+                meta["extras"] = extras
+                save_meta(folder, meta)
             job.update(status="done", song_id=song_id, progress=1.0)
     except Exception as e:
         traceback.print_exc()
@@ -988,6 +1003,7 @@ def start_lyrics(song_id: str, stem: str, notes: str = Form(...), language: str 
 
 
 @app.post("/api/songs/{song_id}/midi/{stem}")
+@with_meta_lock
 def rerender_midi(song_id: str, stem: str, sound: str = Form(None), transpose: int = Form(None), snap: int = Form(None),
                   tempo: float = Form(None)):
     """소리 · 조옮김 · 키 맞추기만 바꿔서 다시 연주 (음정을 다시 읽지 않아 빠름)."""
@@ -1089,6 +1105,7 @@ def notes_file(path: str = Form(...)):
 
 
 @app.get("/api/songs/{song_id}/tempo")
+@with_meta_lock
 def song_tempo(song_id: str):
     """곡 빠르기 (음정을 아직 안 뽑은 트랙에 빈 악보로 시작할 때 박자선용). 한 번 재면 meta에 기억."""
     import transcribe as tr
@@ -1103,6 +1120,7 @@ def song_tempo(song_id: str):
 
 
 @app.post("/api/songs/{song_id}/midi/{stem}/notes")
+@with_meta_lock
 def save_notes(song_id: str, stem: str, notes: str = Form(...), tempo: float = Form(None),
                sound: str = Form(None), origin: str = Form(None)):
     """편집기에서 고친 음표를 저장하고 음정 트랙을 다시 연주. 음정 트랙이 없으면 새로 만든다 (빈 악보 · 가져온 파일).
@@ -1149,6 +1167,7 @@ def save_notes(song_id: str, stem: str, notes: str = Form(...), tempo: float = F
 
 
 @app.post("/api/songs/{song_id}/midi/{stem}/reset")
+@with_meta_lock
 def reset_notes(song_id: str, stem: str):
     """고친 음표를 버리고 AI가 뽑은 (또는 처음 가져온) 음표로 되돌린다."""
     import transcribe as tr
@@ -1171,6 +1190,7 @@ def reset_notes(song_id: str, stem: str):
 
 
 @app.delete("/api/songs/{song_id}/midi/{stem}")
+@with_meta_lock
 def delete_midi(song_id: str, stem: str):
     folder = song_folder(song_id)
     meta = json.loads((folder / "meta.json").read_text())
@@ -1194,7 +1214,9 @@ def song_folder(song_id):
 
 def render_user_track(folder, stem, offset):
     """보관한 내 파일을 곡과 같은 형식·길이로 바꾼다. offset(초)만큼 늦게 (음수면 앞을 잘라) 시작."""
-    src = next((folder / "user").glob(f"{stem}.src.*"))
+    src = next((folder / "user").glob(f"{stem}.src.*"), None)
+    if src is None:  # 보관한 파일이 사라졌으면 500 대신 다시 넣어 달라고 한다
+        raise HTTPException(400, "내 파일을 찾지 못했어요. 다시 넣어 주세요")
     y = decode(src)
     n = audiofile.frames(folder, stem)
     shift = int(round(offset * SR))
@@ -1204,6 +1226,7 @@ def render_user_track(folder, stem, offset):
 
 
 @app.post("/api/songs/{song_id}/user-track")
+@with_meta_lock
 def set_user_track(song_id: str, stem: str = Form(...), path: str = Form(None), name: str = Form(None),
                    base: float = Form(None), nudge: float = Form(None), use: int = Form(None)):
     """트랙을 내 파일(또는 앱에서 녹음한 것)로 바꾸거나, 싱크(nudge)·사용 여부를 바꾼다.
@@ -1245,6 +1268,7 @@ def set_user_track(song_id: str, stem: str = Form(...), path: str = Form(None), 
 
 
 @app.delete("/api/songs/{song_id}/user-track/{stem}")
+@with_meta_lock
 def remove_user_track(song_id: str, stem: str):
     folder = song_folder(song_id)
     meta = json.loads((folder / "meta.json").read_text())

@@ -74,7 +74,13 @@ def _track_pitch(y, progress, fmin, fmax, decoder):
         dec = torchcrepe.decode.viterbi if decoder == "viterbi" else torchcrepe.decode.weighted_argmax
         f0, per = torchcrepe.predict(part, 16000, hop, fmin, fmax, PITCH_MODEL, return_periodicity=True,
                                      batch_size=2048, device=_device(), decoder=dec)
-        f0s.append(f0[0].cpu().numpy()); pers.append(per[0].cpu().numpy())
+        f0, per = f0[0].cpu().numpy(), per[0].cpu().numpy()
+        if i + chunk < total:
+            # crepe는 조각마다 1 + 길이//hop 칸을 낸다. 가운데 조각의 남는 1칸을 버려야
+            # 30초마다 10ms씩 음표가 뒤로 밀리지 않는다.
+            keep = part.shape[1] // hop
+            f0, per = f0[:keep], per[:keep]
+        f0s.append(f0); pers.append(per)
         progress(min(0.95, (i + chunk) / total))
     f0 = np.concatenate(f0s); per = np.concatenate(pers)
     from scipy.ndimage import median_filter

@@ -286,13 +286,15 @@ async function openSong(id) {
   const token = ++loadToken;
   if (playing) pause();
   stopSources(); tracks = {}; offset = 0;
-  song = await (await fetch(`/api/songs/${id}`)).json();
+  const meta = await (await fetch(`/api/songs/${id}`)).json();
+  if (token !== loadToken) return;  // 더 나중에 연 곡이 있으면 그 곡 정보를 덮어쓰지 않는다
+  song = meta;
   $("player").style.display = "block"; $("playerBody").style.display = "none"; $("loadingTracks").style.display = "block";
   $("songTitle").textContent = song.title + (song.mode === "eq" ? "  ·  필터 (이전)" : "");
   $("player").scrollIntoView({ behavior: "smooth", block: "start" });
   const buffers = await Promise.all(song.stems.map(async n =>
     ctx.decodeAudioData(await (await fetch(`/api/songs/${id}/${n}.wav`)).arrayBuffer())));
-  if (token !== loadToken) return;  // 그 사이 다른 곡을 열었으면 무시
+  if (token !== loadToken || song !== meta) return;  // 그 사이 다른 곡을 열었으면 무시
   const saved = store.get("mix:" + id) || {};
   $("tracks").innerHTML = "";
   song.stems.forEach((n, i) => {
